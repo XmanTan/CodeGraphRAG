@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
+from functools import lru_cache
 from pathlib import Path
 import re
 from typing import Any
+import tiktoken
+import gensim.downloader
+from gensim.parsing.preprocessing import STOPWORDS
 
 import relate
 
@@ -120,9 +124,44 @@ def impact_analysis(
     return sorted(impacts.values(), key=lambda item: (item["depth"], item["symbol"]["name"]))
 
 def _terms(text: str) -> set[str]:
-    """Split snake_case and camelCase text into lowercase search terms."""
+    """Split identifiers into words and remove common English filler words."""
     text = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
-    return set(re.findall(r"[A-Za-z0-9]+", text.casefold()))
+    terms = set(re.findall(r"[A-Za-z0-9]+", text.casefold()))
+    # Keep negation words because dropping them can reverse the task meaning.
+    keep_stopwords = {"no", "not", "never", "none", "without"}
+    return {term for term in terms if term not in STOPWORDS or term in keep_stopwords}
+
+
+@lru_cache(maxsize=2)
+def _load_embedding_model(model_name: str) -> Any:
+    """Load and cache a pretrained Gensim word-vector model."""
+    return gensim.downloader.load(model_name)
+
+
+def _best_embedding_match(
+    query_terms: set[str],
+    candidate_terms: set[str],
+    vectors: Any,
+) -> tuple[float, str | None, str | None]:
+    """Return the highest cosine similarity between in-vocabulary word pairs."""
+    best_similarity = 0.0
+    best_query_term = None
+    best_candidate_term = None
+    vocabulary = vectors.key_to_index
+
+    for query_term in query_terms:
+        if query_term not in vocabulary:
+            continue
+        for candidate_term in candidate_terms:
+            if candidate_term not in vocabulary:
+                continue
+            similarity = float(vectors.similarity(query_term, candidate_term))
+            if similarity > best_similarity:
+                best_similarity = similarity
+                best_query_term = query_term
+                best_candidate_term = candidate_term
+
+    return best_similarity, best_query_term, best_candidate_term
 
 def retrieve_context(
     database_path: str | Path,
@@ -131,22 +170,26 @@ def retrieve_context(
     token_budget: int = 500,
     encoding_name: str = "cl100k_base",
     graph_hops: int = 2,
+    max_seed_nodes: int = 5,
+    embedding_model: str | None = "glove-wiki-gigaword-100",
+    min_similarity: float = 0.35,
 ) -> dict[str, Any]:
     """Select graph-related source snippets that fit a tiktoken budget.
 
-    Task terms seed matching symbols. The search expands across both incoming
-    and outgoing graph edges, ranks nearer and stronger lexical matches first,
-    and reads the selected symbol line ranges from the repository.
+    Stopword-filtered task terms produce lexical and pretrained-embedding
+    matches. The strongest ``max_seed_nodes`` matches seed graph expansion.
+    The default GloVe vectors are downloaded and cached on first use; pass
+    ``embedding_model=None`` to use lexical matching only. Selected source
+    ranges are packed into the requested token budget.
     """
     if token_budget < 1:
         raise ValueError("token_budget must be at least 1")
     if graph_hops < 0:
         raise ValueError("graph_hops cannot be negative")
-
-    try:
-        import tiktoken
-    except ImportError as error:
-        raise RuntimeError("Context retrieval requires the installed tiktoken package") from error
+    if max_seed_nodes < 1:
+        raise ValueError("max_seed_nodes must be at least 1")
+    if not 0.0 <= min_similarity <= 1.0:
+        raise ValueError("min_similarity must be between 0 and 1")
 
     encoding = tiktoken.get_encoding(encoding_name)
     graph = read_graph(database_path)
@@ -161,21 +204,43 @@ def retrieve_context(
             "selected": [],
         }
 
+    vectors = _load_embedding_model(embedding_model) if embedding_model else None
+
     adjacency: dict[str, list[tuple[str, dict[str, Any]]]] = {}
     for edge in graph["edges"]:
         adjacency.setdefault(edge["source_id"], []).append((edge["target_id"], edge))
         adjacency.setdefault(edge["target_id"], []).append((edge["source_id"], edge))
 
-    # A direct symbol-name match outranks a path-only match.
+    # Combine lexical overlap with a weaker semantic score for candidate seeds.
     seed_scores: dict[str, float] = {}
-    seed_terms: dict[str, list[str]] = {}
+    seed_reasons: dict[str, str] = {}
     for node in graph["nodes"]:
         node_terms = _terms(f"{node['name']} {node['file']}")
         matched = sorted(task_terms & node_terms)
-        if matched:
-            exact_name_bonus = 2.0 if node["name"].casefold() in task.casefold() else 0.0
-            seed_scores[node["id"]] = 10.0 * len(matched) + exact_name_bonus
-            seed_terms[node["id"]] = matched
+        exact_name_bonus = 2.0 if node["name"].casefold() in task.casefold() else 0.0
+        lexical_score = 10.0 * len(matched) + exact_name_bonus
+        if vectors is None:
+            similarity, query_word, candidate_word = 0.0, None, None
+        else:
+            similarity, query_word, candidate_word = _best_embedding_match(
+                task_terms, node_terms, vectors
+            )
+
+        if matched or similarity >= min_similarity:
+            # Keep embedding-only matches below a direct term overlap.
+            semantic_score = 8.0 * similarity
+            seed_scores[node["id"]] = lexical_score + semantic_score
+            if matched:
+                seed_reasons[node["id"]] = f"matched task terms: {', '.join(matched)}"
+                if similarity >= min_similarity and query_word and candidate_word:
+                    seed_reasons[node["id"]] += (
+                        f"; related words: {query_word} ~ {candidate_word} "
+                        f"({similarity:.2f})"
+                    )
+            else:
+                seed_reasons[node["id"]] = (
+                    f"embedding match: {query_word} ~ {candidate_word} ({similarity:.2f})"
+                )
 
     if not seed_scores:
         return {
@@ -186,10 +251,23 @@ def retrieve_context(
             "selected": [],
         }
 
+    # Limit graph traversal to the strongest lexical/semantic starting nodes.
+    ranked_seed_ids = sorted(
+        seed_scores,
+        key=lambda symbol_id: (
+            -seed_scores[symbol_id],
+            nodes_by_id[symbol_id]["file"],
+            nodes_by_id[symbol_id]["start_line"],
+        ),
+    )
+    seed_ids = ranked_seed_ids[:max_seed_nodes]
+    seed_scores = {symbol_id: seed_scores[symbol_id] for symbol_id in seed_ids}
+    seed_reasons = {symbol_id: seed_reasons[symbol_id] for symbol_id in seed_ids}
+
     candidate_scores = dict(seed_scores)
     candidate_depths = {symbol_id: 0 for symbol_id in seed_scores}
     candidate_reasons = {
-        symbol_id: f"matched task terms: {', '.join(seed_terms[symbol_id])}"
+        symbol_id: seed_reasons[symbol_id]
         for symbol_id in seed_scores
     }
 
@@ -229,6 +307,8 @@ def retrieve_context(
     selected: list[dict[str, Any]] = []
     context_parts: list[str] = []
     tokens_used = 0
+    prompt_prefix = f"Task: {task}\n\nRelevant code:\n"
+
     for symbol_id in ranked:
         node = nodes_by_id[symbol_id]
         source_path = (repo / node["file"]).resolve()
@@ -245,9 +325,11 @@ def retrieve_context(
             f"### {node['file']}:{start}-{end} — {node['kind']} {node['name']}\n"
             f"```python\n{snippet}\n```"
         )
+
         section_tokens = len(encoding.encode(section))
         tentative_context = "\n\n".join([*context_parts, section])
-        tentative_tokens = len(encoding.encode(tentative_context))
+        tentative_prompt = prompt_prefix + tentative_context
+        tentative_tokens = len(encoding.encode(tentative_prompt))
         if tentative_tokens > token_budget:
             continue
 
@@ -310,7 +392,11 @@ def _print_context(
     task: str,
     token_budget: int,
     encoding_name: str,
-    graph_hops: int) -> None:
+    graph_hops: int,
+    max_seed_nodes: int = 5,
+    embedding_model: str | None = "glove-wiki-gigaword-100",
+    min_similarity: float = 0.35,
+) -> None:
     result = retrieve_context(
         database_path,
         repo_root,
@@ -318,6 +404,9 @@ def _print_context(
         token_budget=token_budget,
         encoding_name=encoding_name,
         graph_hops=graph_hops,
+        max_seed_nodes=max_seed_nodes,
+        embedding_model=embedding_model,
+        min_similarity=min_similarity,
     )
     print(f"Selected {len(result['selected'])} symbol(s), {result['tokens_used']}/{token_budget} tokens.")
     for item in result["selected"]:
