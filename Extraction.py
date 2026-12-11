@@ -20,11 +20,13 @@ ALLOWED_RELATIONSHIPS = {"INHERITS_FROM", "PARAMETER_TYPE", "FIELD_TYPE", "CALLS
 
 def node_text(source_bytes: bytes, node: Any) -> str:
     """Return the exact source text covered by a Tree-sitter node."""
+    # Byte offsets keep the slice correct even when earlier text contains Unicode.
     return source_bytes[node.start_byte : node.end_byte].decode("utf-8")
 
 
 def descendants(node: Any) -> Iterator[Any]:
     """Yield a node and all of its named descendants, depth first."""
+    # Named children preserve code-bearing nodes while skipping punctuation.
     if node is None:
         return
     yield node
@@ -32,8 +34,25 @@ def descendants(node: Any) -> Iterator[Any]:
         yield from descendants(child)
 
 
+def _comments_in_body(source_bytes: bytes, body: Any, max_chars: int = 1000) -> str:
+    """Collect comments inside a symbol body as a compact searchable field."""
+    # Bound stored text so long comment blocks do not overwhelm retrieval.
+    if body is None:
+        return ""
+    comments = [
+        node_text(source_bytes, candidate).lstrip("# ").strip()
+        for candidate in descendants(body)
+        if candidate.type == "comment"
+    ]
+    normalized = " ".join(" ".join(comments).split())
+    if len(normalized) > max_chars:
+        return normalized[: max_chars - 3].rstrip() + "..."
+    return normalized
+
+
 def _unwrap_definition(node: Any) -> Any | None:
     """Return a class/function definition, including decorated definitions."""
+    # Decorators wrap declarations in another node, so unwrap before reading fields.
     if node.type in {"class_definition", "function_definition"}:
         return node
     if node.type == "decorated_definition":
@@ -57,6 +76,7 @@ def parse_python_source(
     in a repository-wide graph. Symbol IDs include it to avoid collisions
     between same-named symbols in different files.
     """
+    # Build IDs first so relationship extraction can refer to known local classes.
     language = Language(tree_sitter_python.language())
     parser = Parser(language)
     tree = parser.parse(source_bytes)
@@ -79,12 +99,14 @@ def parse_python_source(
         kind = "class" if declaration.type == "class_definition" else "function"
         symbol_id = f"{file_path}::{kind}:{name}"
         symbol_ids[(kind, name)] = symbol_id
+        body = declaration.child_by_field_name("body")
         symbols.append(
             {
                 "id": symbol_id,
                 "name": name,
                 "kind": kind,
                 "file": file_path,
+                "comments": _comments_in_body(source_bytes, body),
                 "start_line": outer_declaration.start_point.row + 1,
                 "end_line": outer_declaration.end_point.row + 1,
             }
@@ -173,6 +195,7 @@ def parse_python_file(
     source_path: str | Path,
     repo_root: str | Path | None = None) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
     """Read and parse a Python file, using a repository-relative file path."""
+    # Relative paths make symbol IDs stable when the repository moves.
     path = Path(source_path).resolve()
     if repo_root is None:
         file_path = path.name
@@ -186,6 +209,7 @@ def _function_call_references(
     file_path: str,
 ) -> list[tuple[str, str]]:
     """Return (caller ID, directly called function name) pairs."""
+    # Keep only direct calls because attribute calls need scope-aware resolution.
     language = Language(tree_sitter_python.language())
     parser = Parser(language)
     tree = parser.parse(source_bytes)
@@ -222,6 +246,7 @@ def parse_python_repository(
     Calls are linked only when their target name identifies a single function
     in the scanned repository, avoiding guesses for ambiguous names.
     """
+    # Resolve calls after collecting all files so scan order cannot affect links.
     root = Path(repo_root).resolve()
     symbols: list[dict[str, Any]] = []
     relationships: list[dict[str, str]] = []
@@ -268,6 +293,7 @@ def write_graph(
     relationships: list[dict[str, str]],
     database_path: str | Path) -> None:
     """Replace the contents of a POC Relate database with these records."""
+    # Create all nodes before edges so each relationship endpoint is available.
     database = Path(database_path)
     database.parent.mkdir(parents=True, exist_ok=True)
 
@@ -279,11 +305,15 @@ def write_graph(
             label = LABEL_FOR_KIND[symbol["kind"]]
             query = (
                 f"CREATE (n:Symbol:{label} {{"
-                "id: $id, name: $name, kind: $kind, file: $file, "
+                "id: $id, name: $name, kind: $kind, file: $file, comments: $comments, "
                 "start_line: $start_line, end_line: $end_line"
                 "})"
             )
-            conn.execute(query, symbol).consume()
+            graph_symbol = {
+                **symbol,
+                "comments": symbol.get("comments", ""),
+            }
+            conn.execute(query, graph_symbol).consume()
 
         for relationship in relationships:
             rel_type = relationship["type"]
@@ -304,6 +334,7 @@ def index_python_file(
     database_path: str | Path,
     repo_root: str | Path | None = None) -> dict[str, Any]:
     """Parse one Python file, write its graph, and return parsed records."""
+    # Route single-file indexing through the repository parser for consistent IDs.
     resolved_path = Path(source_path).resolve()
     effective_root = Path(repo_root).resolve() if repo_root is not None else resolved_path.parent
     symbols, relationships = parse_python_repository([resolved_path], repo_root=effective_root)

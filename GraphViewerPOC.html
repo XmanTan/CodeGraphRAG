@@ -34,7 +34,7 @@
     header { display: flex; align-items: center; justify-content: space-between; gap: 16px;
       padding: 14px 20px; border-bottom: 1px solid var(--border); background: var(--panel); }
     h1 { margin: 0; font-size: 18px; font-weight: 650; }
-    .summary { color: var(--secondary); font-size: 13px; margin-top: 4px; }
+    .graph-overview { color: var(--secondary); font-size: 13px; margin-top: 4px; }
     .toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
     input, select, button { background: var(--surface); color: var(--text); border: 1px solid var(--control-border);
       border-radius: 6px; padding: 8px 10px; }
@@ -43,7 +43,7 @@
     .upload-button { display: inline-block; padding: 8px 10px; border: 1px solid var(--control-border);
       border-radius: 6px; background: var(--surface); color: var(--text); cursor: pointer; font-size: 13px; }
     .prompt-bar { padding: 10px 20px; border-bottom: 1px solid var(--border); background: var(--panel); }
-    #prompt-form { display: grid; grid-template-columns: minmax(220px, 1fr) 110px auto auto;
+    #prompt-form { display: grid; grid-template-columns: minmax(220px, 1fr) 110px auto auto auto;
       align-items: end; gap: 10px; }
     .prompt-field, .budget-field { display: block; color: var(--secondary); font-size: 12px; }
     .prompt-field input, .budget-field input { display: block; margin-top: 4px; width: 100%; }
@@ -79,6 +79,7 @@
     @media (max-width: 760px) {
       #prompt-form { grid-template-columns: minmax(0, 1fr) 110px; }
       .prompt-field { grid-column: 1 / -1; }
+      .prompt-checkbox { white-space: normal; }
       #run-prompt { grid-column: 1 / -1; }
       main { grid-template-columns: 1fr; grid-template-rows: minmax(45vh, 1fr) 40vh; height: auto; }
       aside { border-left: 0; border-top: 1px solid var(--border); }
@@ -92,7 +93,7 @@
   <header>
     <div>
       <h1>CodeGraph</h1>
-      <div id="summary" class="summary">Loading Relate graph…</div>
+      <div id="graph-overview" class="graph-overview">Loading Relate graph.</div>
       <div class="legend">
         <span><i class="dot class-dot"></i>Class</span>
         <span><i class="dot function-dot"></i>Function</span>
@@ -121,12 +122,16 @@
         <input id="token-budget" type="number" min="1" max="50000" value="500">
       </label>
       <label class="prompt-checkbox">
-        <input id="use-embeddings" type="checkbox">
+        <input id="use-embeddings" type="checkbox" checked>
         <span>Use embeddings</span>
+      </label>
+      <label class="prompt-checkbox" title="Use comments inside indexed symbol bodies when matching prompt terms.">
+        <input id="use-comments" type="checkbox" checked>
+        <span>Use comments</span>
       </label>
       <button id="run-prompt" type="submit">Score and highlight</button>
     </form>
-    <div class="prompt-help">Embedding mode may download GloVe vectors the first time it runs.</div>
+    <div class="prompt-help">Comments are extracted during scanning. Embeddings and comments are enabled by default and can be turned off here. Embedding mode may download GloVe vectors on first use.</div>
     <div id="upload-status" class="upload-status" role="status"></div>
   </section>
   <main>
@@ -278,7 +283,8 @@
           body: JSON.stringify({
             prompt,
             token_budget: Number(document.getElementById('token-budget').value),
-            use_embeddings: document.getElementById('use-embeddings').checked
+            use_embeddings: document.getElementById('use-embeddings').checked,
+            use_comments: document.getElementById('use-comments').checked
           })
         });
         const result = await response.json();
@@ -319,7 +325,7 @@
           name: file.webkitRelativePath || file.name,
           content: await file.text()
         })));
-        status.textContent = 'Parsing files and creating the Relate graph…';
+        status.textContent = 'Parsing files and creating the Relate graph.';
         const response = await fetch('/api/scan', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -327,7 +333,7 @@
         });
         const result = await response.json();
         if (!response.ok) throw new Error(result.detail || response.statusText);
-        status.textContent = `Created graph: ${result.file_count} file(s), ${result.symbol_count} symbol(s), ${result.relationship_count} relationship(s). Reloading…`;
+        status.textContent = `Created graph: ${result.file_count} file(s), ${result.symbol_count} symbol(s), ${result.relationship_count} relationship(s), ${result.comment_count} symbol(s) with comments. Reloading.`;
         window.setTimeout(() => window.location.reload(), 700);
       } catch (error) {
         status.textContent = `Could not scan files: ${error.message}`;
@@ -368,6 +374,14 @@
       meta.textContent = `${data.file}:${data.start_line}-${data.end_line}`;
       details.appendChild(meta);
 
+      const commentsHeading = document.createElement('h3');
+      commentsHeading.textContent = 'Comments';
+      details.appendChild(commentsHeading);
+      const comments = document.createElement('p');
+      comments.className = 'hint';
+      comments.textContent = data.comments || 'No comments found inside this symbol body.';
+      details.appendChild(comments);
+
       const sourceHeading = document.createElement('h3');
       sourceHeading.textContent = 'Source';
       details.appendChild(sourceHeading);
@@ -381,6 +395,7 @@
           return response.json();
         })
         .then(result => {
+          comments.textContent = result.comments || 'No comments found inside this symbol body.';
           source.textContent = result.source_available ? result.source : 'Source file is not available at the configured repository root.';
           addRelationshipList(details, 'Depends on', result.dependencies);
           addRelationshipList(details, 'Used by', result.dependents);
@@ -415,7 +430,7 @@
       const visible = new Set();
       cy.nodes().forEach(node => {
         const data = node.data();
-        const text = `${data.name || data.label} ${data.file} ${data.kind}`.toLowerCase();
+        const text = `${data.name || data.label} ${data.file} ${data.kind} ${data.comments || ''}`.toLowerCase();
         const show = (kind === 'all' || data.kind === kind) && (!query || text.includes(query));
         node.style('display', show ? 'element' : 'none');
         if (show) visible.add(data.id);
@@ -432,9 +447,10 @@
         return response.json();
       })
       .then(graph => {
-        document.getElementById('summary').textContent =
-          `${graph.summary.node_count} symbols | ${graph.summary.edge_count} relationships | ` +
-          `${graph.summary.class_count} classes | ${graph.summary.function_count} functions`;
+        document.getElementById('graph-overview').textContent =
+          `${graph.overview.node_count} symbols | ${graph.overview.edge_count} relationships | ` +
+          `${graph.overview.class_count} classes | ${graph.overview.function_count} functions | ` +
+          `${graph.overview.comment_count} symbols with comments`;
 
         cy = cytoscape({
           container: document.getElementById('graph'),

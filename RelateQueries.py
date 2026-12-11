@@ -17,11 +17,12 @@ import relate
 
 def read_graph(database_path: str | Path) -> dict[str, list[dict[str, Any]]]:
     """Read symbol nodes and relationships from a Relate database."""
+    # Keep graph loading in one place so analysis and retrieval share a schema.
     with relate.connect(str(database_path), read_only=True) as conn:
         node_rows = conn.execute(
             "MATCH (n:Symbol) "
             "RETURN n.id AS id, n.kind AS kind, n.name AS name, n.file AS file, "
-            "n.start_line AS start_line, n.end_line AS end_line "
+            "n.start_line AS start_line, n.end_line AS end_line, n.comments AS comments "
             "ORDER BY n.kind, n.name"
         ).fetchall()
         edge_rows = conn.execute(
@@ -41,6 +42,7 @@ def inspect_symbol(
     symbol_name_or_id: str,
 ) -> list[dict[str, Any]]:
     """Return each matching symbol with its dependencies and dependents."""
+    # Preserve all matches because short names can occur in multiple files.
     graph = read_graph(database_path)
     matches = [
         node
@@ -75,6 +77,7 @@ def impact_analysis(
     For example, a change to ``Shape`` affects ``Square`` through inheritance,
     then functions typed with ``Square`` at the next hop.
     """
+    # Follow incoming edges because those symbols depend on the changed node.
     if max_depth < 1:
         raise ValueError("max_depth must be at least 1")
 
@@ -125,6 +128,7 @@ def impact_analysis(
 
 def _terms(text: str) -> set[str]:
     """Split identifiers into words and remove common English filler words."""
+    # Split camelCase and snake_case before comparing task and symbol vocabulary.
     text = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
     terms = set(re.findall(r"[A-Za-z0-9]+", text.casefold()))
     # Keep negation words because dropping them can reverse the task meaning.
@@ -135,6 +139,7 @@ def _terms(text: str) -> set[str]:
 @lru_cache(maxsize=2)
 def _load_embedding_model(model_name: str) -> Any:
     """Load and cache a pretrained Gensim word-vector model."""
+    # Cache model downloads so each prompt does not reload the vector file.
     return gensim.downloader.load(model_name)
 
 
@@ -144,6 +149,7 @@ def _best_embedding_match(
     vectors: Any,
 ) -> tuple[float, str | None, str | None]:
     """Return the highest cosine similarity between in-vocabulary word pairs."""
+    # Ignore out-of-vocabulary words rather than inventing a semantic score.
     best_similarity = 0.0
     best_query_term = None
     best_candidate_term = None
@@ -173,15 +179,17 @@ def retrieve_context(
     max_seed_nodes: int = 5,
     embedding_model: str | None = "glove-wiki-gigaword-100",
     min_similarity: float = 0.35,
+    use_comments: bool = True,
 ) -> dict[str, Any]:
-    """Select graph-related source snippets that fit a tiktoken budget.
+    """Score and rank graph symbol nodes for a task prompt, then retrieve source context.
 
-    Stopword-filtered task terms produce lexical and pretrained-embedding
-    matches. The strongest ``max_seed_nodes`` matches seed graph expansion.
+    Scores combine symbol/file terms, source comments, and word embeddings.
+    Top-ranked nodes seed graph-neighbor traversal, and relevant source
+    sections are packed within the token budget.
     The default GloVe vectors are downloaded and cached on first use; pass
-    ``embedding_model=None`` to use lexical matching only. Selected source
-    ranges are packed into the requested token budget.
+    ``embedding_model=None`` to use lexical matching only.
     """
+    # Comments help rank candidates; packed context remains source code.
     if token_budget < 1:
         raise ValueError("token_budget must be at least 1")
     if graph_hops < 0:
@@ -215,15 +223,20 @@ def retrieve_context(
     seed_scores: dict[str, float] = {}
     seed_reasons: dict[str, str] = {}
     for node in graph["nodes"]:
-        node_terms = _terms(f"{node['name']} {node['file']}")
-        matched = sorted(task_terms & node_terms)
+        symbol_terms = _terms(f"{node['name']} {node['file']}")
+        comments_terms = _terms(node.get("comments") or "") if use_comments else set()
+        matched_symbol_terms = sorted(task_terms & symbol_terms)
+        matched_comments_terms = sorted(task_terms & comments_terms)
+        node_terms = symbol_terms | comments_terms
+        matched = sorted(set(matched_symbol_terms) | set(matched_comments_terms))
         exact_name_bonus = 2.0 if node["name"].casefold() in task.casefold() else 0.0
         lexical_score = 10.0 * len(matched) + exact_name_bonus
-        if vectors is None:
+        unmatched_task_terms = task_terms - set(matched)
+        if vectors is None or not unmatched_task_terms:
             similarity, query_word, candidate_word = 0.0, None, None
         else:
             similarity, query_word, candidate_word = _best_embedding_match(
-                task_terms, node_terms, vectors
+                unmatched_task_terms, node_terms, vectors
             )
 
         if matched or similarity >= min_similarity:
@@ -231,7 +244,12 @@ def retrieve_context(
             semantic_score = 8.0 * similarity
             seed_scores[node["id"]] = lexical_score + semantic_score
             if matched:
-                seed_reasons[node["id"]] = f"matched task terms: {', '.join(matched)}"
+                reason_parts = []
+                if matched_symbol_terms:
+                    reason_parts.append(f"matched symbol/file terms: {', '.join(matched_symbol_terms)}")
+                if matched_comments_terms:
+                    reason_parts.append(f"matched comment terms: {', '.join(matched_comments_terms)}")
+                seed_reasons[node["id"]] = "; ".join(reason_parts)
                 if similarity >= min_similarity and query_word and candidate_word:
                     seed_reasons[node["id"]] += (
                         f"; related words: {query_word} ~ {candidate_word} "
@@ -359,6 +377,7 @@ def retrieve_context(
     }
 
 def _print_inspection(database_path: str, symbol: str) -> None:
+    # Present both outgoing dependencies and incoming dependents for each match.
     for item in inspect_symbol(database_path, symbol):
         node = item["symbol"]
         print(f"{node['kind']} {node['name']} — {node['file']}:{node['start_line']}-{node['end_line']}")
@@ -374,6 +393,7 @@ def _print_inspection(database_path: str, symbol: str) -> None:
             print(f"    {edge['source']} -[{edge['relationship']}]->")
 
 def _print_impact(database_path: str, symbol: str, max_depth: int) -> None:
+    # Print each affected symbol together with the relationship path from the root.
     impacts = impact_analysis(database_path, symbol, max_depth=max_depth)
     if not impacts:
         print(f"No dependents found for {symbol!r} within {max_depth} hop(s).")
@@ -397,6 +417,7 @@ def _print_context(
     embedding_model: str | None = "glove-wiki-gigaword-100",
     min_similarity: float = 0.35,
 ) -> None:
+    # Show the ranked symbols first, then print the exact context chosen by the budget.
     result = retrieve_context(
         database_path,
         repo_root,

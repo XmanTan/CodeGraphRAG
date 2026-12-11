@@ -33,7 +33,8 @@ REPO_ROOT = PROJECT_ROOT
 class PromptScoreRequest(BaseModel):
     prompt: str = Field(min_length=1, max_length=2000)
     token_budget: int = Field(default=500, ge=1, le=50000)
-    use_embeddings: bool = False
+    use_embeddings: bool = True
+    use_comments: bool = True
 
 
 class PythonFileInput(BaseModel):
@@ -50,6 +51,7 @@ app = FastAPI(title="CodeGraph Relate Viewer")
 
 def _safe_python_relative_path(name: str) -> Path:
     """Validate a browser-supplied relative Python filename."""
+    # Reject path traversal so uploads stay inside the isolated repository root.
     normalized = name.replace("\\", "/")
     relative = PurePosixPath(normalized)
     if (
@@ -65,6 +67,7 @@ def _safe_python_relative_path(name: str) -> Path:
 @app.get("/", response_class=HTMLResponse)
 def graph_viewer() -> str:
     """Serve the small single-page Cytoscape graph viewer."""
+    # Read the page from disk so UI changes do not need to be embedded in Python.
     if not HTML_PAGE_PATH.is_file():
         raise HTTPException(status_code=500, detail=f"Viewer page not found: {HTML_PAGE_PATH}")
     return HTML_PAGE_PATH.read_text(encoding="utf-8")
@@ -73,6 +76,7 @@ def graph_viewer() -> str:
 @app.get("/api/graph")
 def graph_data() -> dict[str, Any]:
     """Return the Relate graph as Cytoscape nodes and edges."""
+    # Convert Relate records into the data shape Cytoscape expects.
     if not DATABASE_PATH.is_file():
         raise HTTPException(
             status_code=404,
@@ -92,6 +96,7 @@ def graph_data() -> dict[str, Any]:
                 "name": str(node["name"]),
                 "kind": str(node["kind"]),
                 "file": str(node["file"]),
+                "comments": str(node.get("comments") or ""),
                 "start_line": node["start_line"],
                 "end_line": node["end_line"],
             }
@@ -112,11 +117,12 @@ def graph_data() -> dict[str, Any]:
 
     return {
         "elements": {"nodes": nodes, "edges": edges},
-        "summary": {
+        "overview": {
             "node_count": len(nodes),
             "edge_count": len(edges),
             "class_count": sum(node["data"]["kind"] == "class" for node in nodes),
             "function_count": sum(node["data"]["kind"] == "function" for node in nodes),
+            "comment_count": sum(bool(node["data"]["comments"]) for node in nodes),
             "relationship_types": sorted(
                 {edge["data"]["relationship"] for edge in edges}
             ),
@@ -127,6 +133,7 @@ def graph_data() -> dict[str, Any]:
 @app.post("/api/retrieve")
 def score_prompt(request: PromptScoreRequest) -> dict[str, Any]:
     """Run graph-guided retrieval and return selected symbols with scores."""
+    # Keep retrieval settings in the request/API layer and return viewer-ready results.
     if not DATABASE_PATH.is_file():
         raise HTTPException(status_code=404, detail=f"Relate database not found: {DATABASE_PATH}")
     if not request.prompt.strip():
@@ -141,6 +148,7 @@ def score_prompt(request: PromptScoreRequest) -> dict[str, Any]:
             graph_hops=2,
             max_seed_nodes=5,
             embedding_model="glove-wiki-gigaword-100" if request.use_embeddings else None,
+            use_comments=request.use_comments,
         )
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
@@ -157,7 +165,8 @@ def score_prompt(request: PromptScoreRequest) -> dict[str, Any]:
 
 @app.post("/api/scan")
 def scan_python_files(request: ScanRequest) -> dict[str, Any]:
-    """Parse uploaded Python files, replace the active graph, and return counts."""
+    """Parse uploaded Python files and replace the active graph."""
+    # Store each upload in its own directory so its source stays paired with its graph.
     global DATABASE_PATH, REPO_ROOT
 
     if not request.files:
@@ -203,12 +212,14 @@ def scan_python_files(request: ScanRequest) -> dict[str, Any]:
         "file_count": len(request.files),
         "symbol_count": len(symbols),
         "relationship_count": len(relationships),
+        "comment_count": sum(bool(symbol.get("comments")) for symbol in symbols),
     }
 
 
 @app.get("/api/symbol/{symbol_id:path}")
 def symbol_details(symbol_id: str) -> dict[str, Any]:
     """Return a symbol's source excerpt and incoming/outgoing relationships."""
+    # Resolve the node's stored relative path and guard source reads to the repo root.
     if not DATABASE_PATH.is_file():
         raise HTTPException(status_code=404, detail=f"Relate database not found: {DATABASE_PATH}")
 
@@ -230,6 +241,7 @@ def symbol_details(symbol_id: str) -> dict[str, Any]:
 
     return {
         "symbol": node,
+        "comments": node.get("comments") or "",
         "source": source,
         "source_available": source_available,
         "dependencies": [edge for edge in graph["edges"] if edge["source_id"] == symbol_id],
@@ -241,6 +253,7 @@ HTML_PAGE_PATH = PROJECT_ROOT / "GraphViewerPOC.html"
 
 
 def main() -> None:
+    # Allow the local viewer to use a chosen database, source root, host, and port.
     global DATABASE_PATH, REPO_ROOT
 
     parser = argparse.ArgumentParser(description="Run the local CodeGraph Relate viewer")
