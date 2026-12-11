@@ -1,2 +1,3 @@
 /codegraph_poc
 *.ipynb
+.codegraph/

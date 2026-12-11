@@ -447,10 +447,15 @@
         return response.json();
       })
       .then(graph => {
-        document.getElementById('graph-overview').textContent =
-          `${graph.overview.node_count} symbols | ${graph.overview.edge_count} relationships | ` +
-          `${graph.overview.class_count} classes | ${graph.overview.function_count} functions | ` +
-          `${graph.overview.comment_count} symbols with comments`;
+        const overview = document.getElementById('graph-overview');
+        if (graph.overview.node_count === 0) {
+          overview.textContent = 'No symbols indexed yet. Scan Python files to create a graph.';
+        } else {
+          overview.textContent =
+            `${graph.overview.node_count} symbols | ${graph.overview.edge_count} relationships | ` +
+            `${graph.overview.class_count} classes | ${graph.overview.function_count} functions | ` +
+            `${graph.overview.comment_count} symbols with comments`;
+        }
 
         cy = cytoscape({
           container: document.getElementById('graph'),

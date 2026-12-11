@@ -6,6 +6,7 @@ parameter and field types, and direct function calls across scanned files.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
@@ -16,6 +17,22 @@ from tree_sitter import Language, Parser
 
 LABEL_FOR_KIND = {"class": "Class", "function": "Function"}
 ALLOWED_RELATIONSHIPS = {"INHERITS_FROM", "PARAMETER_TYPE", "FIELD_TYPE", "CALLS"}
+DEFAULT_EXCLUDED_DIRECTORIES = {
+    ".git",
+    ".hg",
+    ".svn",
+    ".codegraph",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".tox",
+    ".venv",
+    "__pycache__",
+    "build",
+    "dist",
+    "env",
+    "node_modules",
+    "venv",
+}
 
 
 def node_text(source_bytes: bytes, node: Any) -> str:
@@ -327,6 +344,61 @@ def write_graph(
             conn.execute(query, relationship).consume()
 
         conn.commit()
+
+
+def discover_python_files(
+    repo_root: str | Path,
+    exclude_dirs: Iterable[str] = DEFAULT_EXCLUDED_DIRECTORIES,
+) -> list[Path]:
+    """Return Python files below a repository, skipping generated/vendor folders."""
+    root = Path(repo_root).expanduser().resolve()
+    if not root.is_dir():
+        raise NotADirectoryError(f"Repository root is not a directory: {root}")
+
+    # Prune excluded folders before os.walk descends into generated or vendored code.
+    excluded = {name.casefold() for name in exclude_dirs}
+    python_files: list[Path] = []
+    for current_dir, child_dirs, filenames in os.walk(root, followlinks=False):
+        child_dirs[:] = sorted(
+            name for name in child_dirs if name.casefold() not in excluded
+        )
+        for filename in filenames:
+            if filename.casefold().endswith(".py"):
+                python_files.append(Path(current_dir) / filename)
+
+    return sorted(path.resolve() for path in python_files)
+
+
+def index_python_repository(
+    repo_root: str | Path,
+    database_path: str | Path | None = None,
+    exclude_dirs: Iterable[str] = DEFAULT_EXCLUDED_DIRECTORIES,
+) -> dict[str, Any]:
+    """Discover, parse, and index a Python repository in its own Relate database."""
+    root = Path(repo_root).expanduser().resolve()
+    if not root.is_dir():
+        raise NotADirectoryError(f"Repository root is not a directory: {root}")
+
+    source_paths = discover_python_files(root, exclude_dirs=exclude_dirs)
+    if not source_paths:
+        raise ValueError(f"No Python files found under repository root: {root}")
+
+    # Resolve repository-wide relationships before replacing this project's graph.
+    symbols, relationships = parse_python_repository(source_paths, repo_root=root)
+    destination = (
+        Path(database_path).expanduser().resolve()
+        if database_path is not None
+        else root / ".codegraph" / "graph.rl"
+    )
+    write_graph(symbols, relationships, destination)
+    return {
+        "repo_root": str(root),
+        "database_path": str(destination),
+        "file_count": len(source_paths),
+        "symbol_count": len(symbols),
+        "relationship_count": len(relationships),
+        "comment_count": sum(bool(symbol.get("comments")) for symbol in symbols),
+    }
 
 
 def index_python_file(

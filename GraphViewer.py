@@ -2,12 +2,12 @@
 
 Run from the project root in the ``neo4j`` conda environment:
 
-    python GraphViewerPOC.py
+    python GraphViewer.py
 
-By default, the viewer reads ``codegraph_poc/shape_graph.rl`` and serves the
+By default, the viewer reads ``.codegraph`` and serves the
 project root as the source repository. Override either path with:
 
-    python GraphViewerPOC.py --database path/to/graph.rl --repo-root path/to/repo
+    python GraphViewer.py --database path/to/graph.rl --repo-root path/to/repo
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ from RelateQueries import read_graph, retrieve_context
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-DATABASE_PATH = PROJECT_ROOT / "codegraph_poc" / "shape_graph.rl"
+DATABASE_PATH = PROJECT_ROOT / ".codegraph" / "graph.rl"
 REPO_ROOT = PROJECT_ROOT
 
 
@@ -179,7 +179,7 @@ def scan_python_files(request: ScanRequest) -> dict[str, Any]:
         raise HTTPException(status_code=413, detail="Combined upload size must be 10 MB or less")
 
     upload_id = uuid4().hex
-    upload_root = PROJECT_ROOT / "codegraph_poc" / "uploads" / upload_id
+    upload_root = PROJECT_ROOT / ".codegraph" / "uploads" / upload_id
     repo_root = upload_root / "repo"
     database_path = upload_root / "graph.rl"
     repo_root.mkdir(parents=True, exist_ok=True)
@@ -249,7 +249,7 @@ def symbol_details(symbol_id: str) -> dict[str, Any]:
     }
 
 
-HTML_PAGE_PATH = PROJECT_ROOT / "GraphViewerPOC.html"
+HTML_PAGE_PATH = PROJECT_ROOT / "GraphViewer.html"
 
 
 def main() -> None:

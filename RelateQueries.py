@@ -180,12 +180,17 @@ def retrieve_context(
     embedding_model: str | None = "glove-wiki-gigaword-100",
     min_similarity: float = 0.35,
     use_comments: bool = True,
+    exclude_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     """Score and rank graph symbol nodes for a task prompt, then retrieve source context.
 
     Scores combine symbol/file terms, source comments, and word embeddings.
-    Top-ranked nodes seed graph-neighbor traversal, and relevant source
-    sections are packed within the token budget.
+    Top-ranked nodes seed graph-neighbor traversal, and source sections are
+    added in score order until the next section would exceed the token budget.
+    Symbol IDs in ``exclude_ids`` are omitted so callers can retrieve further
+    sections for the same task without repeating context they already have.
+    The highest-ranked available section is always included, even if it alone
+    exceeds the budget.
     The default GloVe vectors are downloaded and cached on first use; pass
     ``embedding_model=None`` to use lexical matching only.
     """
@@ -321,6 +326,10 @@ def retrieve_context(
             nodes_by_id[symbol_id]["start_line"],
         ),
     )
+    # Keep the original ranking stable while allowing callers to page forward
+    # by excluding sections they have already added to their context.
+    excluded_ids = exclude_ids or set()
+    ranked = [symbol_id for symbol_id in ranked if symbol_id not in excluded_ids]
 
     selected: list[dict[str, Any]] = []
     context_parts: list[str] = []
@@ -348,9 +357,11 @@ def retrieve_context(
         tentative_context = "\n\n".join([*context_parts, section])
         tentative_prompt = prompt_prefix + tentative_context
         tentative_tokens = len(encoding.encode(tentative_prompt))
-        if tentative_tokens > token_budget:
-            continue
+        if tentative_tokens > token_budget and selected:
+            # Preserve score order: once the next symbol no longer fits, stop.
+            break
 
+        # Always retain the highest-ranked source section, even if it is oversized.
         context_parts.append(section)
         tokens_used = tentative_tokens
         selected.append(
