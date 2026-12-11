@@ -1,0 +1,424 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CodeGraph Relate Viewer</title>
+  <script>
+    (() => {
+      let savedTheme = null;
+      try { savedTheme = localStorage.getItem('codegraph-theme'); } catch (_) {}
+      const systemTheme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+      document.documentElement.dataset.theme = savedTheme || systemTheme;
+    })();
+  </script>
+  <script src="https://unpkg.com/cytoscape/dist/cytoscape.min.js"></script>
+  <style>
+    :root { font-family: Segoe UI, Arial, sans-serif; }
+    :root[data-theme="dark"] {
+      color-scheme: dark;
+      --page: #111827; --panel: #172033; --graph: #0b1220; --surface: #0b1220;
+      --text: #e5e7eb; --muted: #9ca3af; --secondary: #aab6ca; --heading: #9fb1cc;
+      --meta: #b9c5d7; --border: #374151; --control-border: #475569; --source-border: #334155;
+      --class-node: #7c6cf2; --function-node: #17a9a1;
+    }
+    :root[data-theme="light"] {
+      color-scheme: light;
+      --page: #f3f6fb; --panel: #ffffff; --graph: #eef3f9; --surface: #ffffff;
+      --text: #172033; --muted: #5b6475; --secondary: #536174; --heading: #536174;
+      --meta: #435066; --border: #d5deea; --control-border: #aebbd0; --source-border: #d5deea;
+      --class-node: #afcbff; --function-node: #ffd0a8;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--page); color: var(--text); }
+    header { display: flex; align-items: center; justify-content: space-between; gap: 16px;
+      padding: 14px 20px; border-bottom: 1px solid var(--border); background: var(--panel); }
+    h1 { margin: 0; font-size: 18px; font-weight: 650; }
+    .summary { color: var(--secondary); font-size: 13px; margin-top: 4px; }
+    .toolbar { display: flex; gap: 8px; align-items: center; }
+    input, select, button { background: var(--surface); color: var(--text); border: 1px solid var(--control-border);
+      border-radius: 6px; padding: 8px 10px; }
+    input { width: min(34vw, 310px); }
+    button { cursor: pointer; }
+    .prompt-bar { padding: 10px 20px; border-bottom: 1px solid var(--border); background: var(--panel); }
+    #prompt-form { display: grid; grid-template-columns: minmax(220px, 1fr) 110px auto auto;
+      align-items: end; gap: 10px; }
+    .prompt-field, .budget-field { display: block; color: var(--secondary); font-size: 12px; }
+    .prompt-field input, .budget-field input { display: block; margin-top: 4px; width: 100%; }
+    .prompt-checkbox { display: flex; align-items: center; gap: 7px; height: 35px; white-space: nowrap;
+      color: var(--secondary); font-size: 12px; }
+    .prompt-checkbox input { width: auto; margin: 0; accent-color: #7c6cf2; }
+    #run-prompt { white-space: nowrap; }
+    .prompt-help { color: var(--muted); font-size: 11px; margin-top: 6px; }
+    main { display: grid; grid-template-columns: minmax(0, 1fr) 340px; height: calc(100vh - 155px); }
+    #graph { min-width: 0; height: 100%; background: var(--graph); }
+    aside { overflow: auto; border-left: 1px solid var(--border); padding: 18px; background: var(--panel); }
+    aside h2 { margin: 0 0 12px; font-size: 17px; }
+    aside h3 { margin: 20px 0 8px; color: var(--heading); font-size: 12px; text-transform: uppercase;
+      letter-spacing: .08em; }
+    .hint, .muted { color: var(--muted); font-size: 13px; line-height: 1.5; }
+    .meta { color: var(--meta); font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+    pre { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--surface); border: 1px solid var(--source-border);
+      padding: 12px; border-radius: 6px; font-size: 12px; line-height: 1.5; }
+    ul { padding-left: 18px; font-size: 13px; line-height: 1.6; }
+    .legend { display: flex; gap: 12px; color: var(--secondary); font-size: 12px; margin-top: 8px; }
+    .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; }
+    .class-dot { background: var(--class-node); }
+    .function-dot { background: var(--function-node); }
+    #score-list { padding-left: 22px; margin: 10px 0 18px; }
+    #score-list li { margin-bottom: 10px; }
+    .score-result { display: block; width: 100%; padding: 7px 8px; text-align: left;
+      font-size: 12px; font-weight: 600; }
+    .score-reason { color: var(--muted); font-size: 11px; line-height: 1.45; margin: 4px 2px 0; }
+    .score-summary { color: var(--secondary); font-size: 12px; margin-top: 6px; }
+    .side-divider { border-top: 1px solid var(--border); margin: 16px 0; }
+    #status { color: #fbbf24; font-size: 13px; }
+    @media (max-width: 760px) {
+      #prompt-form { grid-template-columns: minmax(0, 1fr) 110px; }
+      .prompt-field { grid-column: 1 / -1; }
+      #run-prompt { grid-column: 1 / -1; }
+      main { grid-template-columns: 1fr; grid-template-rows: minmax(45vh, 1fr) 40vh; height: auto; }
+      aside { border-left: 0; border-top: 1px solid var(--border); }
+      header { align-items: flex-start; flex-direction: column; }
+      input { width: 55vw; }
+      .prompt-field input, .budget-field input { width: 100%; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>CodeGraph</h1>
+      <div id="summary" class="summary">Loading Relate graph…</div>
+      <div class="legend">
+        <span><i class="dot class-dot"></i>Class</span>
+        <span><i class="dot function-dot"></i>Function</span>
+      </div>
+    </div>
+    <div class="toolbar">
+      <input id="search" type="search" placeholder="Search symbol or file">
+      <select id="kind-filter" aria-label="Filter by symbol kind">
+        <option value="all">All symbols</option>
+        <option value="class">Classes</option>
+        <option value="function">Functions</option>
+      </select>
+      <button id="fit">Fit graph</button>
+      <button id="theme-toggle" type="button" aria-label="Toggle color theme">Theme</button>
+    </div>
+  </header>
+  <section class="prompt-bar" aria-label="Test graph-guided retrieval">
+    <form id="prompt-form">
+      <label class="prompt-field">Test prompt
+        <input id="task-prompt" type="text" maxlength="2000"
+          placeholder="e.g. How is the area of a square calculated?" required>
+      </label>
+      <label class="budget-field">Token budget
+        <input id="token-budget" type="number" min="1" max="50000" value="500">
+      </label>
+      <label class="prompt-checkbox">
+        <input id="use-embeddings" type="checkbox">
+        <span>Use embeddings</span>
+      </label>
+      <button id="run-prompt" type="submit">Score and highlight</button>
+    </form>
+    <div class="prompt-help">Embedding mode may download GloVe vectors the first time it runs.</div>
+  </section>
+  <main>
+    <div id="graph" aria-label="Interactive code graph"></div>
+    <aside>
+      <section id="prompt-results">
+        <h2>Prompt scores</h2>
+        <div id="prompt-status" class="muted">Enter a prompt to score and highlight relevant symbols.</div>
+        <div id="score-summary" class="score-summary"></div>
+        <ol id="score-list"></ol>
+      </section>
+      <div class="side-divider"></div>
+      <section id="symbol-details">
+      <div id="status">Loading graph data…</div>
+      <p class="hint">Select a node to inspect its source and relationships. Directed arrows point from a symbol to what it depends on.</p>
+      </section>
+    </aside>
+  </main>
+  <script>
+    const details = document.getElementById('symbol-details');
+    let cy;
+
+    function cytoscapeStyles(theme) {
+      const colors = theme === 'dark'
+        ? { text: '#f8fafc', edge: '#64748b', arrow: '#94a3b8', edgeText: '#cbd5e1', edgeBg: '#0b1220',
+            classNode: '#7c6cf2', functionNode: '#17a9a1', nodeBorder: '#d1fae5', focus: '#fde68a', retrieval: '#fde68a' }
+        : { text: '#172033', edge: '#7a8799', arrow: '#64748b', edgeText: '#334155', edgeBg: '#eef3f9',
+            classNode: '#afcbff', functionNode: '#ffd0a8', nodeBorder: '#ffffff', focus: '#e6c84f', retrieval: '#e6c84f' };
+
+      return [
+        { selector: 'node', style: {
+          'label': 'data(label)', 'color': colors.text, 'font-size': 12,
+          'text-valign': 'center', 'text-halign': 'center', 'text-wrap': 'wrap',
+          'text-max-width': 110, 'width': 46, 'height': 46,
+          'background-color': colors.functionNode, 'border-width': 2, 'border-color': colors.nodeBorder
+        }},
+        { selector: 'node[kind = "class"]', style: {
+          'background-color': colors.classNode, 'shape': 'round-rectangle', 'width': 62, 'height': 42
+        }},
+        { selector: 'edge', style: {
+          'width': 2, 'line-color': colors.edge, 'target-arrow-color': colors.arrow,
+          'target-arrow-shape': 'triangle', 'curve-style': 'bezier',
+          'label': 'data(relationship)', 'font-size': 6, 'color': colors.edgeText,
+          'text-background-color': colors.edgeBg, 'text-background-opacity': 1,
+          'text-background-padding': 2
+        }},
+        { selector: '.faded', style: { 'opacity': 0.15 }},
+        { selector: 'node.retrieved', style: { 'border-width': 4, 'border-color': colors.retrieval }},
+        { selector: 'edge.retrieval-edge', style: {
+          'line-color': colors.retrieval, 'target-arrow-color': colors.retrieval, 'width': 4
+        }},
+        { selector: 'node.focused', style: { 'border-width': 5, 'border-color': colors.focus }},
+        { selector: 'edge.neighbor', style: {
+          'line-color': colors.focus, 'target-arrow-color': colors.focus, 'width': 4
+        }}
+      ];
+    }
+
+    function applyTheme(theme) {
+      document.documentElement.dataset.theme = theme;
+      try { localStorage.setItem('codegraph-theme', theme); } catch (_) {}
+      const toggle = document.getElementById('theme-toggle');
+      toggle.textContent = theme === 'dark' ? 'Light mode' : 'Dark mode';
+      toggle.setAttribute('aria-pressed', String(theme === 'dark'));
+      document.getElementById('graph').style.backgroundColor = theme === 'dark' ? '#0b1220' : '#eef3f9';
+      if (cy) cy.style(cytoscapeStyles(theme));
+    }
+
+    function focusNode(node) {
+      cy.elements().addClass('faded').removeClass('focused neighbor');
+      node.closedNeighborhood().removeClass('faded');
+      node.addClass('focused');
+      node.connectedEdges().addClass('neighbor');
+      renderSymbol(node.data());
+    }
+
+    function applyScoreHighlights(selected) {
+      const selectedIds = new Set();
+      cy.elements().removeClass('faded focused neighbor retrieved retrieval-edge');
+      cy.nodes().forEach(node => node.data('label', node.data('name') || node.data('label')));
+      if (!selected.length) return;
+
+      cy.elements().addClass('faded');
+      selected.forEach(item => {
+        const node = cy.getElementById(item.id);
+        if (!node.length) return;
+        node.data('label', `${node.data('name')}\n${Number(item.score).toFixed(1)}`);
+        node.removeClass('faded').addClass('retrieved');
+        selectedIds.add(item.id);
+      });
+      cy.edges().forEach(edge => {
+        if (selectedIds.has(edge.data('source')) && selectedIds.has(edge.data('target'))) {
+          edge.removeClass('faded').addClass('retrieval-edge');
+        }
+      });
+    }
+
+    function renderScores(result) {
+      const selected = result.selected || [];
+      const scoreList = document.getElementById('score-list');
+      scoreList.replaceChildren();
+      document.getElementById('prompt-status').textContent = selected.length
+        ? `Highlighted ${selected.length} selected symbol(s). Click a result to focus it.`
+        : 'No symbols matched. Try different terms or enable embeddings.';
+      document.getElementById('score-summary').textContent =
+        `Prompt + context tokens: ${result.tokens_used}/${result.token_budget}`;
+
+      selected.forEach(item => {
+        const row = document.createElement('li');
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'score-result';
+        button.textContent = `${item.name} (${item.kind}) | score ${Number(item.score).toFixed(1)} | hop ${item.graph_distance} | ${item.tokens} section tokens`;
+        button.addEventListener('click', () => {
+          const node = cy.getElementById(item.id);
+          if (node.length) {
+            focusNode(node);
+            cy.center(node);
+          }
+        });
+        const reason = document.createElement('div');
+        reason.className = 'score-reason';
+        reason.textContent = item.reason;
+        row.append(button, reason);
+        scoreList.appendChild(row);
+      });
+      applyScoreHighlights(selected);
+    }
+
+    async function submitPrompt(event) {
+      event.preventDefault();
+      const prompt = document.getElementById('task-prompt').value.trim();
+      if (!prompt) return;
+      if (!cy) {
+        document.getElementById('prompt-status').textContent = 'The graph is still loading.';
+        return;
+      }
+
+      const submitButton = document.getElementById('run-prompt');
+      submitButton.disabled = true;
+      document.getElementById('prompt-status').textContent =
+        document.getElementById('use-embeddings').checked
+          ? 'Scoring prompt with embeddings; the model may download on first use…'
+          : 'Scoring prompt…';
+      try {
+        const response = await fetch('/api/retrieve', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            prompt,
+            token_budget: Number(document.getElementById('token-budget').value),
+            use_embeddings: document.getElementById('use-embeddings').checked
+          })
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.detail || response.statusText);
+        document.getElementById('search').value = '';
+        document.getElementById('kind-filter').value = 'all';
+        applyFilters();
+        renderScores(result);
+      } catch (error) {
+        document.getElementById('score-list').replaceChildren();
+        document.getElementById('score-summary').textContent = '';
+        document.getElementById('prompt-status').textContent = `Could not score prompt: ${error.message}`;
+        applyScoreHighlights([]);
+      } finally {
+        submitButton.disabled = false;
+      }
+    }
+
+    document.getElementById('prompt-form').addEventListener('submit', submitPrompt);
+
+    function setStatus(message, color = '#aab6ca') {
+      const currentStatus = document.getElementById('status');
+      if (currentStatus) {
+        currentStatus.textContent = message;
+        currentStatus.style.color = color;
+      }
+    }
+
+    function showError(message) {
+      setStatus(message, '#f87171');
+    }
+
+    function renderSymbol(data) {
+      details.replaceChildren();
+      const selectedStatus = document.createElement('div');
+      selectedStatus.id = 'status';
+      selectedStatus.className = 'muted';
+      selectedStatus.textContent = 'Selected symbol';
+      details.appendChild(selectedStatus);
+
+      const title = document.createElement('h2');
+      title.textContent = `${data.kind}: ${data.name || data.label}`;
+      details.appendChild(title);
+
+      const meta = document.createElement('div');
+      meta.className = 'meta';
+      meta.textContent = `${data.file}:${data.start_line}-${data.end_line}`;
+      details.appendChild(meta);
+
+      const sourceHeading = document.createElement('h3');
+      sourceHeading.textContent = 'Source';
+      details.appendChild(sourceHeading);
+      const source = document.createElement('pre');
+      source.textContent = 'Loading source…';
+      details.appendChild(source);
+
+      fetch(`/api/symbol/${encodeURIComponent(data.id)}`)
+        .then(response => {
+          if (!response.ok) return response.json().then(body => { throw new Error(body.detail || response.statusText); });
+          return response.json();
+        })
+        .then(result => {
+          source.textContent = result.source_available ? result.source : 'Source file is not available at the configured repository root.';
+          addRelationshipList(details, 'Depends on', result.dependencies);
+          addRelationshipList(details, 'Used by', result.dependents);
+        })
+        .catch(error => { source.textContent = `Could not load symbol details: ${error.message}`; });
+    }
+
+    function addRelationshipList(parent, headingText, relationships) {
+      const heading = document.createElement('h3');
+      heading.textContent = headingText;
+      parent.appendChild(heading);
+      if (!relationships.length) {
+        const empty = document.createElement('div');
+        empty.className = 'muted';
+        empty.textContent = 'None';
+        parent.appendChild(empty);
+        return;
+      }
+      const list = document.createElement('ul');
+      relationships.forEach(edge => {
+        const item = document.createElement('li');
+        const otherName = headingText === 'Depends on' ? edge.target : edge.source;
+        item.textContent = `${edge.relationship} -> ${otherName}`;
+        list.appendChild(item);
+      });
+      parent.appendChild(list);
+    }
+
+    function applyFilters() {
+      const query = document.getElementById('search').value.trim().toLowerCase();
+      const kind = document.getElementById('kind-filter').value;
+      const visible = new Set();
+      cy.nodes().forEach(node => {
+        const data = node.data();
+        const text = `${data.name || data.label} ${data.file} ${data.kind}`.toLowerCase();
+        const show = (kind === 'all' || data.kind === kind) && (!query || text.includes(query));
+        node.style('display', show ? 'element' : 'none');
+        if (show) visible.add(data.id);
+      });
+      cy.edges().forEach(edge => {
+        const show = visible.has(edge.data('source')) && visible.has(edge.data('target'));
+        edge.style('display', show ? 'element' : 'none');
+      });
+    }
+
+    fetch('/api/graph')
+      .then(response => {
+        if (!response.ok) return response.json().then(body => { throw new Error(body.detail || response.statusText); });
+        return response.json();
+      })
+      .then(graph => {
+        document.getElementById('summary').textContent =
+          `${graph.summary.node_count} symbols | ${graph.summary.edge_count} relationships | ` +
+          `${graph.summary.class_count} classes | ${graph.summary.function_count} functions`;
+
+        cy = cytoscape({
+          container: document.getElementById('graph'),
+          elements: graph.elements,
+          style: cytoscapeStyles(document.documentElement.dataset.theme),
+          layout: { name: 'cose', animate: false, fit: true, padding: 45, nodeRepulsion: 5000 }
+        });
+
+        cy.on('tap', 'node', event => {
+          focusNode(event.target);
+        });
+        cy.on('tap', event => {
+          if (event.target === cy) {
+            cy.elements().removeClass('faded focused neighbor');
+            details.innerHTML = '<div id="status" class="muted">Graph overview</div><p class="hint">Select a node to inspect its source and relationships. Directed arrows point from a symbol to what it depends on.</p>';
+          }
+        });
+
+        document.getElementById('search').addEventListener('input', applyFilters);
+        document.getElementById('kind-filter').addEventListener('change', applyFilters);
+        document.getElementById('fit').addEventListener('click', () => cy.fit(undefined, 45));
+        setStatus('Graph loaded', '#86efac');
+      })
+      .catch(error => showError(`Could not load graph: ${error.message}`));
+
+    applyTheme(document.documentElement.dataset.theme === 'light' ? 'light' : 'dark');
+    document.getElementById('theme-toggle').addEventListener('click', () => {
+      const nextTheme = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+      applyTheme(nextTheme);
+    });
+  </script>
+</body>
+</html>
