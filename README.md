@@ -48,6 +48,18 @@ Dynamic dispatch, reflection, and relationships the extractor cannot resolve
 may not appear in the graph. Additional Tree-sitter grammars and extraction
 rules are needed to index other languages.
 
+## How it uses Relate
+
+- **Mode:** Single file, persisted at `<repo-root>/.codegraph/graph.rl`.
+- **Why this mode:** The index stays local and can be reused across sessions
+  and agents that point to the same repository, without running a separate
+  database service.
+- **What the graph models:** Each indexed function or class is a `Symbol` node
+  with its name, kind, repository-relative file, source line range, and
+  comments. Typed edges model `CALLS`, `INHERITS_FROM`, `PARAMETER_TYPE`, and
+  `FIELD_TYPE` relationships. Source text remains in the repository and is
+  read when a search returns a code section.
+
 ## Requirements
 
 - Python 3.11 or newer
