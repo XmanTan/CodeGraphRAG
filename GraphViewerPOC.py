@@ -13,13 +13,15 @@ project root as the source repository. Override either path with:
 from __future__ import annotations
 
 import argparse
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
+from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
+from Extraction import parse_python_repository, write_graph
 from RelateQueries import read_graph, retrieve_context
 
 
@@ -34,7 +36,30 @@ class PromptScoreRequest(BaseModel):
     use_embeddings: bool = False
 
 
+class PythonFileInput(BaseModel):
+    name: str
+    content: str
+
+
+class ScanRequest(BaseModel):
+    files: list[PythonFileInput]
+
+
 app = FastAPI(title="CodeGraph Relate Viewer")
+
+
+def _safe_python_relative_path(name: str) -> Path:
+    """Validate a browser-supplied relative Python filename."""
+    normalized = name.replace("\\", "/")
+    relative = PurePosixPath(normalized)
+    if (
+        not normalized
+        or relative.is_absolute()
+        or any(part in {".", ".."} or ":" in part for part in relative.parts)
+        or relative.suffix.casefold() != ".py"
+    ):
+        raise ValueError(f"Invalid Python file path: {name!r}")
+    return Path(*relative.parts)
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -127,6 +152,57 @@ def score_prompt(request: PromptScoreRequest) -> dict[str, Any]:
         "tokens_used": result["tokens_used"],
         "token_budget": result["token_budget"],
         "selected": result["selected"],
+    }
+
+
+@app.post("/api/scan")
+def scan_python_files(request: ScanRequest) -> dict[str, Any]:
+    """Parse uploaded Python files, replace the active graph, and return counts."""
+    global DATABASE_PATH, REPO_ROOT
+
+    if not request.files:
+        raise HTTPException(status_code=422, detail="Upload at least one Python file")
+    if len(request.files) > 100:
+        raise HTTPException(status_code=413, detail="Upload no more than 100 Python files at a time")
+
+    total_bytes = sum(len(item.content.encode("utf-8")) for item in request.files)
+    if total_bytes > 10 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Combined upload size must be 10 MB or less")
+
+    upload_id = uuid4().hex
+    upload_root = PROJECT_ROOT / "codegraph_poc" / "uploads" / upload_id
+    repo_root = upload_root / "repo"
+    database_path = upload_root / "graph.rl"
+    repo_root.mkdir(parents=True, exist_ok=True)
+
+    source_paths = []
+    seen_paths: set[str] = set()
+    try:
+        for item in request.files:
+            relative_path = _safe_python_relative_path(item.name)
+            relative_key = relative_path.as_posix().casefold()
+            if relative_key in seen_paths:
+                raise ValueError(f"Duplicate filename in upload: {item.name!r}")
+            seen_paths.add(relative_key)
+
+            source_path = repo_root / relative_path
+            source_path.parent.mkdir(parents=True, exist_ok=True)
+            source_path.write_text(item.content, encoding="utf-8")
+            source_paths.append(source_path)
+
+        symbols, relationships = parse_python_repository(source_paths, repo_root=repo_root)
+        write_graph(symbols, relationships, database_path)
+    except (OSError, SyntaxError, UnicodeError, ValueError) as error:
+        raise HTTPException(status_code=422, detail=f"Could not scan upload: {error}") from error
+    except Exception as error:
+        raise HTTPException(status_code=500, detail=f"Could not create Relate graph: {error}") from error
+
+    DATABASE_PATH = database_path
+    REPO_ROOT = repo_root
+    return {
+        "file_count": len(request.files),
+        "symbol_count": len(symbols),
+        "relationship_count": len(relationships),
     }
 
 

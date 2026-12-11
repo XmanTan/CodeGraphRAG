@@ -35,11 +35,13 @@
       padding: 14px 20px; border-bottom: 1px solid var(--border); background: var(--panel); }
     h1 { margin: 0; font-size: 18px; font-weight: 650; }
     .summary { color: var(--secondary); font-size: 13px; margin-top: 4px; }
-    .toolbar { display: flex; gap: 8px; align-items: center; }
+    .toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
     input, select, button { background: var(--surface); color: var(--text); border: 1px solid var(--control-border);
       border-radius: 6px; padding: 8px 10px; }
     input { width: min(34vw, 310px); }
     button { cursor: pointer; }
+    .upload-button { display: inline-block; padding: 8px 10px; border: 1px solid var(--control-border);
+      border-radius: 6px; background: var(--surface); color: var(--text); cursor: pointer; font-size: 13px; }
     .prompt-bar { padding: 10px 20px; border-bottom: 1px solid var(--border); background: var(--panel); }
     #prompt-form { display: grid; grid-template-columns: minmax(220px, 1fr) 110px auto auto;
       align-items: end; gap: 10px; }
@@ -50,6 +52,7 @@
     .prompt-checkbox input { width: auto; margin: 0; accent-color: #7c6cf2; }
     #run-prompt { white-space: nowrap; }
     .prompt-help { color: var(--muted); font-size: 11px; margin-top: 6px; }
+    .upload-status { color: var(--secondary); font-size: 12px; margin-top: 5px; }
     main { display: grid; grid-template-columns: minmax(0, 1fr) 340px; height: calc(100vh - 155px); }
     #graph { min-width: 0; height: 100%; background: var(--graph); }
     aside { overflow: auto; border-left: 1px solid var(--border); padding: 18px; background: var(--panel); }
@@ -104,6 +107,8 @@
       </select>
       <button id="fit">Fit graph</button>
       <button id="theme-toggle" type="button" aria-label="Toggle color theme">Theme</button>
+      <input id="python-upload" type="file" accept=".py,text/x-python" multiple hidden>
+      <label class="upload-button" for="python-upload">Scan Python files</label>
     </div>
   </header>
   <section class="prompt-bar" aria-label="Test graph-guided retrieval">
@@ -122,6 +127,7 @@
       <button id="run-prompt" type="submit">Score and highlight</button>
     </form>
     <div class="prompt-help">Embedding mode may download GloVe vectors the first time it runs.</div>
+    <div id="upload-status" class="upload-status" role="status"></div>
   </section>
   <main>
     <div id="graph" aria-label="Interactive code graph"></div>
@@ -291,7 +297,47 @@
       }
     }
 
+    async function uploadPythonFiles(event) {
+      const input = event.currentTarget;
+      const selectedFiles = Array.from(input.files || []);
+      const pythonFiles = selectedFiles.filter(file => file.name.toLowerCase().endsWith('.py'));
+      const status = document.getElementById('upload-status');
+      if (!pythonFiles.length) {
+        status.textContent = 'Choose one or more .py files to scan.';
+        input.value = '';
+        return;
+      }
+      if (pythonFiles.length > 100 || pythonFiles.reduce((sum, file) => sum + file.size, 0) > 10 * 1024 * 1024) {
+        status.textContent = 'Upload up to 100 Python files with a combined size of 10 MB or less.';
+        input.value = '';
+        return;
+      }
+
+      status.textContent = `Reading ${pythonFiles.length} Python file(s)…`;
+      try {
+        const payloadFiles = await Promise.all(pythonFiles.map(async file => ({
+          name: file.webkitRelativePath || file.name,
+          content: await file.text()
+        })));
+        status.textContent = 'Parsing files and creating the Relate graph…';
+        const response = await fetch('/api/scan', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ files: payloadFiles })
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.detail || response.statusText);
+        status.textContent = `Created graph: ${result.file_count} file(s), ${result.symbol_count} symbol(s), ${result.relationship_count} relationship(s). Reloading…`;
+        window.setTimeout(() => window.location.reload(), 700);
+      } catch (error) {
+        status.textContent = `Could not scan files: ${error.message}`;
+      } finally {
+        input.value = '';
+      }
+    }
+
     document.getElementById('prompt-form').addEventListener('submit', submitPrompt);
+    document.getElementById('python-upload').addEventListener('change', uploadPythonFiles);
 
     function setStatus(message, color = '#aab6ca') {
       const currentStatus = document.getElementById('status');

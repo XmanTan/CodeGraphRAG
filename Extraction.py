@@ -1,13 +1,13 @@
 """Reusable Tree-sitter extraction and Relate storage for the CodeGraph POC.
 
-The current extractor handles top-level Python classes and functions, local
-inheritance, and class names used in annotated function parameters.
+The extractor handles top-level classes/functions, inheritance, annotated
+parameter and field types, and direct function calls across scanned files.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterable, Iterator
 
 import relate
 import tree_sitter_python
@@ -15,7 +15,7 @@ from tree_sitter import Language, Parser
 
 
 LABEL_FOR_KIND = {"class": "Class", "function": "Function"}
-ALLOWED_RELATIONSHIPS = {"INHERITS_FROM", "PARAMETER_TYPE"}
+ALLOWED_RELATIONSHIPS = {"INHERITS_FROM", "PARAMETER_TYPE", "FIELD_TYPE", "CALLS"}
 
 
 def node_text(source_bytes: bytes, node: Any) -> str:
@@ -30,6 +30,22 @@ def descendants(node: Any) -> Iterator[Any]:
     yield node
     for child in node.named_children:
         yield from descendants(child)
+
+
+def _unwrap_definition(node: Any) -> Any | None:
+    """Return a class/function definition, including decorated definitions."""
+    if node.type in {"class_definition", "function_definition"}:
+        return node
+    if node.type == "decorated_definition":
+        return next(
+            (
+                child
+                for child in node.named_children
+                if child.type in {"class_definition", "function_definition"}
+            ),
+            None,
+        )
+    return None
 
 
 def parse_python_source(
@@ -50,8 +66,9 @@ def parse_python_source(
     symbols: list[dict[str, Any]] = []
     symbol_ids: dict[tuple[str, str], str] = {}
 
-    for declaration in tree.root_node.named_children:
-        if declaration.type not in {"class_definition", "function_definition"}:
+    for outer_declaration in tree.root_node.named_children:
+        declaration = _unwrap_definition(outer_declaration)
+        if declaration is None:
             continue
 
         name_node = declaration.child_by_field_name("name")
@@ -68,8 +85,8 @@ def parse_python_source(
                 "name": name,
                 "kind": kind,
                 "file": file_path,
-                "start_line": declaration.start_point.row + 1,
-                "end_line": declaration.end_point.row + 1,
+                "start_line": outer_declaration.start_point.row + 1,
+                "end_line": outer_declaration.end_point.row + 1,
             }
         )
 
@@ -80,7 +97,10 @@ def parse_python_source(
     }
     relationships: list[dict[str, str]] = []
 
-    for declaration in tree.root_node.named_children:
+    for outer_declaration in tree.root_node.named_children:
+        declaration = _unwrap_definition(outer_declaration)
+        if declaration is None:
+            continue
         name_node = declaration.child_by_field_name("name")
         if name_node is None:
             continue
@@ -100,6 +120,28 @@ def parse_python_source(
                             "type": "INHERITS_FROM",
                         }
                     )
+
+            referenced_field_types: set[str] = set()
+            body = declaration.child_by_field_name("body")
+            for candidate in (body.named_children if body is not None else []):
+                if candidate.type != "assignment":
+                    continue
+                annotation = candidate.child_by_field_name("type")
+                for type_node in descendants(annotation):
+                    if type_node.type != "identifier":
+                        continue
+                    type_name = node_text(source_bytes, type_node)
+                    if type_name in class_ids:
+                        referenced_field_types.add(type_name)
+
+            for type_name in sorted(referenced_field_types):
+                relationships.append(
+                    {
+                        "source_id": symbol_ids[("class", owner_name)],
+                        "target_id": class_ids[type_name],
+                        "type": "FIELD_TYPE",
+                    }
+                )
 
         elif declaration.type == "function_definition":
             parameters = declaration.child_by_field_name("parameters")
@@ -137,6 +179,88 @@ def parse_python_file(
     else:
         file_path = path.relative_to(Path(repo_root).resolve()).as_posix()
     return parse_python_source(path.read_bytes(), file_path)
+
+
+def _function_call_references(
+    source_bytes: bytes,
+    file_path: str,
+) -> list[tuple[str, str]]:
+    """Return (caller ID, directly called function name) pairs."""
+    language = Language(tree_sitter_python.language())
+    parser = Parser(language)
+    tree = parser.parse(source_bytes)
+    references: list[tuple[str, str]] = []
+
+    for outer_declaration in tree.root_node.named_children:
+        declaration = _unwrap_definition(outer_declaration)
+        if declaration is None or declaration.type != "function_definition":
+            continue
+        name_node = declaration.child_by_field_name("name")
+        if name_node is None:
+            continue
+        caller_id = f"{file_path}::function:{node_text(source_bytes, name_node)}"
+
+        for candidate in descendants(declaration):
+            if candidate.type != "call":
+                continue
+            function_node = candidate.child_by_field_name("function")
+            # Resolve direct calls such as read_graph(...). Attribute calls
+            # are skipped because they may refer to methods or external code.
+            if function_node is None or function_node.type != "identifier":
+                continue
+            references.append((caller_id, node_text(source_bytes, function_node)))
+
+    return references
+
+
+def parse_python_repository(
+    source_paths: Iterable[str | Path],
+    repo_root: str | Path,
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """Parse files together and resolve direct function calls across them.
+
+    Calls are linked only when their target name identifies a single function
+    in the scanned repository, avoiding guesses for ambiguous names.
+    """
+    root = Path(repo_root).resolve()
+    symbols: list[dict[str, Any]] = []
+    relationships: list[dict[str, str]] = []
+    call_references: list[tuple[str, str]] = []
+
+    for source_path in source_paths:
+        path = Path(source_path).resolve()
+        file_path = path.relative_to(root).as_posix()
+        source_bytes = path.read_bytes()
+        file_symbols, file_relationships = parse_python_source(source_bytes, file_path)
+        symbols.extend(file_symbols)
+        relationships.extend(file_relationships)
+        call_references.extend(_function_call_references(source_bytes, file_path))
+
+    function_ids_by_name: dict[str, list[str]] = {}
+    for symbol in symbols:
+        if symbol["kind"] == "function":
+            function_ids_by_name.setdefault(symbol["name"], []).append(symbol["id"])
+
+    known_relationships = {
+        (edge["source_id"], edge["target_id"], edge["type"])
+        for edge in relationships
+    }
+    for caller_id, called_name in call_references:
+        candidates = function_ids_by_name.get(called_name, [])
+        if len(candidates) != 1:
+            continue
+        edge_key = (caller_id, candidates[0], "CALLS")
+        if edge_key not in known_relationships:
+            relationships.append(
+                {
+                    "source_id": caller_id,
+                    "target_id": candidates[0],
+                    "type": "CALLS",
+                }
+            )
+            known_relationships.add(edge_key)
+
+    return symbols, relationships
 
 
 def write_graph(
@@ -180,6 +304,8 @@ def index_python_file(
     database_path: str | Path,
     repo_root: str | Path | None = None) -> dict[str, Any]:
     """Parse one Python file, write its graph, and return parsed records."""
-    symbols, relationships = parse_python_file(source_path, repo_root=repo_root)
+    resolved_path = Path(source_path).resolve()
+    effective_root = Path(repo_root).resolve() if repo_root is not None else resolved_path.parent
+    symbols, relationships = parse_python_repository([resolved_path], repo_root=effective_root)
     write_graph(symbols, relationships, database_path)
     return {"symbols": symbols, "relationships": relationships}
